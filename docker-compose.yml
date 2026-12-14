@@ -1,0 +1,23 @@
+# n8n running locally, with a ./files folder shared with the workflow.
+# The AI runs on your own PC with Ollama (free), outside Docker.
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    container_name: n8n-lead-qualifier
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - GENERIC_TIMEZONE=Africa/Casablanca
+      - TZ=Africa/Casablanca
+      - N8N_RESTRICT_FILE_ACCESS_TO=/files
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_SECURE_COOKIE=false
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./files:/files
+
+volumes:
+  n8n_data:

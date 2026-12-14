@@ -1,0 +1,284 @@
+{
+  "name": "AI Lead Qualifier (n8n + local AI)",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "bde9db6d-4ec3-4ff3-a2fa-9ec1e2e78988",
+      "name": "Run workflow",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "a1",
+              "name": "llm_base_url",
+              "value": "http://host.docker.internal:11434/v1",
+              "type": "string"
+            },
+            {
+              "id": "a2",
+              "name": "model",
+              "value": "qwen2.5:7b",
+              "type": "string"
+            },
+            {
+              "id": "a3",
+              "name": "api_key",
+              "value": "ollama",
+              "type": "string"
+            },
+            {
+              "id": "a4",
+              "name": "input_file",
+              "value": "/files/leads.csv",
+              "type": "string"
+            },
+            {
+              "id": "a5",
+              "name": "output_file",
+              "value": "/files/leads-qualified.xlsx",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "0cdf01ba-5e4d-4ed7-91e6-6416881996f9",
+      "name": "Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "fileSelector": "={{ $json.input_file }}",
+        "options": {}
+      },
+      "id": "ff5c3357-6526-48c0-880e-02423fff73fb",
+      "name": "Read leads file",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "7b5a2ebd-1e8f-4535-a02e-6ab77ef1ace7",
+      "name": "Extract leads from CSV",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "batchSize": 1,
+        "options": {}
+      },
+      "id": "89f19dba-89ce-498b-9194-eb0282581b7d",
+      "name": "Loop over leads (one at a time)",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Config').first().json.llm_base_url }}/chat/completions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Config').first().json.api_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ model: $('Config').first().json.model, temperature: 0.2, max_tokens: 500, response_format: { type: 'json_object' }, messages: [ { role: 'system', content: \"You are a sales assistant for a small AI & automation agency.\\nYou receive one inbound lead (name, email, company, message) and must qualify it.\\nReturn ONLY a JSON object with exactly these keys:\\n- \\\"score\\\": integer 0-100 (how likely this lead becomes a paying client)\\n- \\\"priority\\\": \\\"hot\\\" (clear need + budget or urgency), \\\"warm\\\" (real need, missing details), \\\"cold\\\" (vague, tiny or unclear) or \\\"spam\\\" (get-rich-quick, crypto/trading promises, \\\"pay after results\\\", scams, nonsense, or anything unrealistic; spam always gets score below 10)\\n- \\\"language\\\": \\\"en\\\" or \\\"fr\\\", the language of the lead's message\\n- \\\"need\\\": what the lead wants, in 10 words or less\\n- \\\"summary\\\": one sentence for the sales team: need, budget, timeline if known\\n- \\\"reply_subject\\\": a short email subject\\n- \\\"reply_email\\\": a friendly, professional reply in the SAME language as the lead, under 120 words, that restates their need and proposes a 15-minute call. Sign as \\\"Sabir\\\". Never invent prices. For spam, reply_email must be an empty string.\\nBase everything only on the lead's message. Do not invent facts.\" }, { role: 'user', content: 'Name: ' + $json.name + '\\nEmail: ' + $json.email + '\\nCompany: ' + ($json.company || '-') + '\\nMessage: ' + $json.message } ] }) }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "18033c89-9f7f-471d-b3dc-c4f5b7607e03",
+      "name": "AI: qualify lead + draft reply",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        460
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Combine each lead with the AI's analysis, then sort: best leads first.\nconst leads = $('Extract leads from CSV').all();\nconst order = { hot: 0, warm: 1, cold: 2, spam: 3, review: 4 };\nconst rows = $input.all().map((item, i) => {\n  const lead = leads[i].json;\n  let ai = {};\n  try {\n    const raw = item.json.choices[0].message.content.replace(/```json|```/g, '').trim();\n    ai = JSON.parse(raw);\n  } catch (e) {\n    ai = { priority: 'review', summary: 'AI answer could not be read, check manually' };\n  }\n  const priority = String(ai.priority || 'review').toLowerCase();\n  return {\n    priority,\n    score: Number(ai.score) || 0,\n    name: lead.name,\n    email: lead.email,\n    company: lead.company || '',\n    need: ai.need || '',\n    summary: ai.summary || '',\n    language: ai.language || '',\n    reply_subject: ai.reply_subject || '',\n    reply_email: priority === 'spam' ? '' : (ai.reply_email || ''),\n    original_message: lead.message,\n    processed_at: new Date().toISOString().slice(0, 16).replace('T', ' '),\n  };\n});\nrows.sort((a, b) => (order[a.priority] ?? 9) - (order[b.priority] ?? 9) || b.score - a.score);\nreturn rows.map(json => ({ json }));"
+      },
+      "id": "23b78499-f20b-4627-af5a-9ad65b2875f5",
+      "name": "Combine & rank leads",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "xlsx",
+        "options": {
+          "fileName": "leads-qualified.xlsx",
+          "headerRow": true,
+          "sheetName": "Qualified leads"
+        }
+      },
+      "id": "b64d0849-5a3f-4f05-9eb6-b31a0661034c",
+      "name": "Build Excel report",
+      "type": "n8n-nodes-base.convertToFile",
+      "typeVersion": 1.1,
+      "position": [
+        1320,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "write",
+        "fileName": "={{ $('Config').first().json.output_file }}",
+        "options": {}
+      },
+      "id": "52847e48-8d65-46b4-9e39-ed82a194f1a9",
+      "name": "Save report",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        1540,
+        140
+      ]
+    }
+  ],
+  "connections": {
+    "Run workflow": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Read leads file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read leads file": {
+      "main": [
+        [
+          {
+            "node": "Extract leads from CSV",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract leads from CSV": {
+      "main": [
+        [
+          {
+            "node": "Loop over leads (one at a time)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop over leads (one at a time)": {
+      "main": [
+        [
+          {
+            "node": "Combine & rank leads",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "AI: qualify lead + draft reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI: qualify lead + draft reply": {
+      "main": [
+        [
+          {
+            "node": "Loop over leads (one at a time)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Combine & rank leads": {
+      "main": [
+        [
+          {
+            "node": "Build Excel report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Excel report": {
+      "main": [
+        [
+          {
+            "node": "Save report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
